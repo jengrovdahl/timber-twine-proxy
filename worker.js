@@ -101,3 +101,6 @@ export default {
     });
   },
 };
+
+// updated for GitHub-connected deploys
+// v2
