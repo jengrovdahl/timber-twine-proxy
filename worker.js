@@ -3,7 +3,7 @@ export default {
     const allowedOrigin = "https://jengrovdahl.github.io";
     const corsHeaders = {
       "Access-Control-Allow-Origin": allowedOrigin,
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
     };
 
@@ -45,21 +45,22 @@ export default {
       });
     }
 
+    function getExecResult(pipelineResult, index) {
+      const r = pipelineResult.results[index];
+      if (r.type === "error") throw new Error(JSON.stringify(r.error));
+      return r.response.result;
+    }
+
     const url = new URL(request.url);
 
     try {
       // ---- GET /products ----
       if (url.pathname === "/products" && request.method === "GET") {
         const result = await tursoPipeline([
-          {
-            type: "execute",
-            stmt: { sql: "SELECT id, name, category, price, stock, track_stock FROM products ORDER BY name" },
-          },
+          { type: "execute", stmt: { sql: "SELECT id, name, category, price, stock, track_stock FROM products ORDER BY name" } },
           { type: "close" },
         ]);
-        const execRes = result.results[0];
-        if (execRes.type === "error") throw new Error(JSON.stringify(execRes.error));
-        const rows = rowsToObjects(execRes.response.result);
+        const rows = rowsToObjects(getExecResult(result, 0));
         const products = rows.map(r => ({
           id: r.id,
           name: r.name,
@@ -105,7 +106,18 @@ export default {
         return json({ ok: true, id: productId });
       }
 
-      // ---- POST /sale ----
+      // ---- DELETE /products?id=... ----
+      if (url.pathname === "/products" && request.method === "DELETE") {
+        const id = url.searchParams.get("id");
+        if (!id) return json({ error: "Missing id" }, 400);
+        await tursoPipeline([
+          { type: "execute", stmt: { sql: "DELETE FROM products WHERE id = ?", args: [{ type: "text", value: id }] } },
+          { type: "close" },
+        ]);
+        return json({ ok: true });
+      }
+
+      // ---- POST /sale (create) ----
       if (url.pathname === "/sale" && request.method === "POST") {
         const body = await request.json();
         const { subtotal, tax, total, items, paymentMethod, location } = body;
@@ -159,6 +171,89 @@ export default {
 
         await tursoPipeline(statements);
         return json({ ok: true, saleId });
+      }
+
+      // ---- GET /sales?from=&to= (history) ----
+      if (url.pathname === "/sales" && request.method === "GET") {
+        const from = url.searchParams.get("from");
+        const to = url.searchParams.get("to");
+        let sql = "SELECT id, subtotal, tax, total, county, payment_method, created_at FROM sales";
+        const args = [];
+        const conditions = [];
+        if (from) { conditions.push("date(created_at) >= date(?)"); args.push({ type: "text", value: from }); }
+        if (to) { conditions.push("date(created_at) <= date(?)"); args.push({ type: "text", value: to }); }
+        if (conditions.length) sql += " WHERE " + conditions.join(" AND ");
+        sql += " ORDER BY created_at DESC";
+
+        const result = await tursoPipeline([
+          { type: "execute", stmt: { sql, args } },
+          { type: "execute", stmt: { sql: "SELECT id, sale_id, description, unit_price, quantity, line_total FROM sale_items" } },
+          { type: "close" },
+        ]);
+
+        const saleRows = rowsToObjects(getExecResult(result, 0));
+        const itemRows = rowsToObjects(getExecResult(result, 1));
+
+        const itemsBySale = {};
+        for (const it of itemRows) {
+          if (!itemsBySale[it.sale_id]) itemsBySale[it.sale_id] = [];
+          itemsBySale[it.sale_id].push({
+            description: it.description,
+            unitPrice: parseFloat(it.unit_price),
+            quantity: parseInt(it.quantity, 10),
+            lineTotal: parseFloat(it.line_total),
+          });
+        }
+
+        const sales = saleRows.map(s => ({
+          id: s.id,
+          subtotal: parseFloat(s.subtotal),
+          tax: parseFloat(s.tax),
+          total: parseFloat(s.total),
+          location: s.county,
+          paymentMethod: s.payment_method,
+          createdAt: s.created_at,
+          items: itemsBySale[s.id] || [],
+        }));
+
+        return json({ sales });
+      }
+
+      // ---- PATCH /sales (edit) ----
+      if (url.pathname === "/sales" && request.method === "PATCH") {
+        const body = await request.json();
+        const { id, subtotal, tax, total, paymentMethod, location } = body;
+        if (!id) return json({ error: "Missing id" }, 400);
+        await tursoPipeline([
+          {
+            type: "execute",
+            stmt: {
+              sql: "UPDATE sales SET subtotal = ?, tax = ?, total = ?, payment_method = ?, county = ? WHERE id = ?",
+              args: [
+                { type: "float", value: subtotal },
+                { type: "float", value: tax },
+                { type: "float", value: total },
+                paymentMethod ? { type: "text", value: String(paymentMethod) } : { type: "null" },
+                location ? { type: "text", value: String(location) } : { type: "null" },
+                { type: "text", value: id },
+              ],
+            },
+          },
+          { type: "close" },
+        ]);
+        return json({ ok: true });
+      }
+
+      // ---- DELETE /sales?id=... ----
+      if (url.pathname === "/sales" && request.method === "DELETE") {
+        const id = url.searchParams.get("id");
+        if (!id) return json({ error: "Missing id" }, 400);
+        await tursoPipeline([
+          { type: "execute", stmt: { sql: "DELETE FROM sale_items WHERE sale_id = ?", args: [{ type: "text", value: id }] } },
+          { type: "execute", stmt: { sql: "DELETE FROM sales WHERE id = ?", args: [{ type: "text", value: id }] } },
+          { type: "close" },
+        ]);
+        return json({ ok: true });
       }
 
       return json({ error: "Not found" }, 404);
