@@ -1,4 +1,111 @@
+async function tursoPipelineTop(env, statements) {
+  const res = await fetch(`${env.TURSO_URL}/v2/pipeline`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${env.TURSO_AUTH_TOKEN}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ requests: statements }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(errText);
+  }
+  return res.json();
+}
+
+function rowsToObjects(execResult) {
+  const { cols, rows } = execResult;
+  return rows.map(row => {
+    const obj = {};
+    cols.forEach((col, i) => {
+      const v = row[i];
+      obj[col.name] = v.type === "null" ? null : v.value;
+    });
+    return obj;
+  });
+}
+
+function getExecResult(pipelineResult, index) {
+  const r = pipelineResult.results[index];
+  if (r.type === "error") throw new Error(JSON.stringify(r.error));
+  return r.response.result;
+}
+
+async function checkRatesNotice(env) {
+  const NOTICE_URL = "https://www.revenue.state.mn.us/local-sales-tax-notices";
+
+  await tursoPipelineTop(env, [
+    { type: "execute", stmt: { sql: `CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT
+    )` } },
+    { type: "close" },
+  ]);
+
+  const res = await fetch(NOTICE_URL, { headers: { "User-Agent": "timber-twine-pos-rate-checker" } });
+  const text = await res.text();
+
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  const hashHex = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
+
+  const result = await tursoPipelineTop(env, [
+    { type: "execute", stmt: { sql: "SELECT key, value FROM app_settings WHERE key IN ('notices_hash','stale','stale_since')" } },
+    { type: "close" },
+  ]);
+  const rows = rowsToObjects(getExecResult(result, 0));
+  const settings = {};
+  rows.forEach(r => { settings[r.key] = r.value; });
+
+  const now = new Date().toISOString();
+  const previousHash = settings.notices_hash;
+  const isFirstRun = previousHash === undefined;
+  const changed = !isFirstRun && previousHash !== hashHex;
+
+  const statements = [
+    {
+      type: "execute",
+      stmt: {
+        sql: "INSERT INTO app_settings (key, value) VALUES ('notices_hash', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        args: [{ type: "text", value: hashHex }],
+      },
+    },
+    {
+      type: "execute",
+      stmt: {
+        sql: "INSERT INTO app_settings (key, value) VALUES ('last_checked_at', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        args: [{ type: "text", value: now }],
+      },
+    },
+  ];
+
+  if (changed) {
+    statements.push({
+      type: "execute",
+      stmt: {
+        sql: "INSERT INTO app_settings (key, value) VALUES ('stale', '1') ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      },
+    });
+    statements.push({
+      type: "execute",
+      stmt: {
+        sql: "INSERT INTO app_settings (key, value) VALUES ('stale_since', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        args: [{ type: "text", value: now }],
+      },
+    });
+  }
+
+  statements.push({ type: "close" });
+  await tursoPipelineTop(env, statements);
+
+  return { checkedAt: now, changed, isFirstRun };
+}
+
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(checkRatesNotice(env));
+  },
+
   async fetch(request, env) {
     const allowedOrigin = "https://jengrovdahl.github.io";
     const corsHeaders = {
@@ -17,41 +124,8 @@ export default {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
 
-    async function tursoPipeline(statements) {
-      const res = await fetch(`${env.TURSO_URL}/v2/pipeline`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${env.TURSO_AUTH_TOKEN}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ requests: statements }),
-      });
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(errText);
-      }
-      return res.json();
-    }
-
-    function rowsToObjects(execResult) {
-      const { cols, rows } = execResult;
-      return rows.map(row => {
-        const obj = {};
-        cols.forEach((col, i) => {
-          const v = row[i];
-          obj[col.name] = v.type === "null" ? null : v.value;
-        });
-        return obj;
-      });
-    }
-
-    function getExecResult(pipelineResult, index) {
-      const r = pipelineResult.results[index];
-      if (r.type === "error") throw new Error(JSON.stringify(r.error));
-      return r.response.result;
-    }
-
     const url = new URL(request.url);
+    const tursoPipeline = (statements) => tursoPipelineTop(env, statements);
 
     try {
       // ---- GET /products ----
@@ -251,6 +325,37 @@ export default {
         await tursoPipeline([
           { type: "execute", stmt: { sql: "DELETE FROM sale_items WHERE sale_id = ?", args: [{ type: "text", value: id }] } },
           { type: "execute", stmt: { sql: "DELETE FROM sales WHERE id = ?", args: [{ type: "text", value: id }] } },
+          { type: "close" },
+        ]);
+        return json({ ok: true });
+      }
+
+      // ---- GET /rates-status ----
+      if (url.pathname === "/rates-status" && request.method === "GET") {
+        const result = await tursoPipeline([
+          { type: "execute", stmt: { sql: "SELECT key, value FROM app_settings WHERE key IN ('last_checked_at','stale','stale_since')" } },
+          { type: "close" },
+        ]);
+        const rows = rowsToObjects(getExecResult(result, 0));
+        const settings = {};
+        rows.forEach(r => { settings[r.key] = r.value; });
+        return json({
+          lastCheckedAt: settings.last_checked_at || null,
+          possiblyStale: settings.stale === "1",
+          staleSince: settings.stale_since || null,
+        });
+      }
+
+      // ---- POST /admin/check-rates-now (manual trigger, same logic as the nightly cron) ----
+      if (url.pathname === "/admin/check-rates-now" && request.method === "POST") {
+        const result = await checkRatesNotice(env);
+        return json(result);
+      }
+
+      // ---- POST /admin/clear-rates-flag ----
+      if (url.pathname === "/admin/clear-rates-flag" && request.method === "POST") {
+        await tursoPipeline([
+          { type: "execute", stmt: { sql: "INSERT INTO app_settings (key, value) VALUES ('stale', '0') ON CONFLICT(key) DO UPDATE SET value=excluded.value" } },
           { type: "close" },
         ]);
         return json({ ok: true });
