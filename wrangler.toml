@@ -4,3 +4,5 @@ compatibility_date = "2026-08-01"
 
 [vars]
 TURSO_URL = "https://timber-twine-pos-jengrovdahl.aws-us-east-2.turso.io"
+[triggers]
+crons = ["0 8 * * *"]
