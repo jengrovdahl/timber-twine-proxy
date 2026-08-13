@@ -28,7 +28,7 @@ export default {
       });
     }
 
-    const { subtotal, tax, total, items } = body;
+    const { subtotal, tax, total, items, paymentMethod, location } = body;
     if (
       typeof subtotal !== "number" ||
       typeof tax !== "number" ||
@@ -47,12 +47,14 @@ export default {
       {
         type: "execute",
         stmt: {
-          sql: "INSERT INTO sales (id, subtotal, tax, total) VALUES (?, ?, ?, ?)",
+          sql: "INSERT INTO sales (id, subtotal, tax, total, county, payment_method) VALUES (?, ?, ?, ?, ?, ?)",
           args: [
             { type: "text", value: saleId },
             { type: "float", value: subtotal },
             { type: "float", value: tax },
             { type: "float", value: total },
+            location ? { type: "text", value: String(location) } : { type: "null" },
+            paymentMethod ? { type: "text", value: String(paymentMethod) } : { type: "null" },
           ],
         },
       },
@@ -101,6 +103,3 @@ export default {
     });
   },
 };
-
-// updated for GitHub-connected deploys
-// v2
