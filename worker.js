@@ -131,7 +131,7 @@ export default {
       // ---- GET /products ----
       if (url.pathname === "/products" && request.method === "GET") {
         const result = await tursoPipeline([
-          { type: "execute", stmt: { sql: "SELECT id, name, category, price, stock, track_stock FROM products ORDER BY name" } },
+          { type: "execute", stmt: { sql: "SELECT id, name, category, price, stock, track_stock, variable_price FROM products ORDER BY name" } },
           { type: "close" },
         ]);
         const rows = rowsToObjects(getExecResult(result, 0));
@@ -142,6 +142,7 @@ export default {
           price: parseFloat(r.price),
           stock: parseInt(r.stock, 10),
           trackStock: String(r.track_stock) === "1",
+          variablePrice: String(r.variable_price) === "1",
         }));
         return json({ products });
       }
@@ -149,29 +150,33 @@ export default {
       // ---- POST /products (create or update) ----
       if (url.pathname === "/products" && request.method === "POST") {
         const body = await request.json();
-        const { id, name, category, price, stock, trackStock } = body;
-        if (!name || typeof price !== "number" || isNaN(price)) {
+        const { id, name, category, price, stock, trackStock, variablePrice } = body;
+        const hasValidPrice = typeof price === "number" && !isNaN(price);
+        if (!name || (!variablePrice && !hasValidPrice)) {
           return json({ error: "Missing name or price" }, 400);
         }
+        const normalizedPrice = hasValidPrice ? price : 0;
         const productId = id || `p-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         await tursoPipeline([
           {
             type: "execute",
             stmt: {
-              sql: `INSERT INTO products (id, name, category, price, stock, track_stock) VALUES (?, ?, ?, ?, ?, ?)
+              sql: `INSERT INTO products (id, name, category, price, stock, track_stock, variable_price) VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                       name=excluded.name,
                       category=excluded.category,
                       price=excluded.price,
                       stock=excluded.stock,
-                      track_stock=excluded.track_stock`,
+                      track_stock=excluded.track_stock,
+                      variable_price=excluded.variable_price`,
               args: [
                 { type: "text", value: productId },
                 { type: "text", value: String(name) },
                 { type: "text", value: String(category || "") },
-                { type: "float", value: price },
+                { type: "float", value: normalizedPrice },
                 { type: "integer", value: String(Number.isFinite(stock) ? stock : 0) },
                 { type: "integer", value: String(trackStock === false ? 0 : 1) },
+                { type: "integer", value: String(variablePrice === true ? 1 : 0) },
               ],
             },
           },
@@ -361,6 +366,19 @@ export default {
         return json({ ok: true });
       }
 
+      // ---- POST /admin/migrate-variable-price (adds column if missing) ----
+      if (url.pathname === "/admin/migrate-variable-price" && request.method === "POST") {
+        try {
+          await tursoPipeline([
+            { type: "execute", stmt: { sql: "ALTER TABLE products ADD COLUMN variable_price INTEGER NOT NULL DEFAULT 0" } },
+            { type: "close" },
+          ]);
+          return json({ ok: true, added: true });
+        } catch (err) {
+          return json({ ok: true, added: false, note: String(err && err.message ? err.message : err) });
+        }
+      }
+
       // ---- POST /admin/init-schema (idempotent, one-time table setup) ----
       if (url.pathname === "/admin/init-schema" && request.method === "POST") {
         await tursoPipeline([
@@ -371,6 +389,7 @@ export default {
             price REAL NOT NULL,
             stock INTEGER NOT NULL DEFAULT 0,
             track_stock INTEGER NOT NULL DEFAULT 1,
+            variable_price INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
           )` } },
           { type: "execute", stmt: { sql: `CREATE TABLE IF NOT EXISTS custom_orders (
