@@ -350,7 +350,7 @@ export default {
         await ensureEventsSchema(env);
         await ensureCreatorsSchema(env);
         const body = await request.json();
-        const { subtotal, tax, total, items, paymentMethod, location, createdAt, eventId, creatorId } = body;
+        const { subtotal, tax, total, items, paymentMethod, location, createdAt, eventId, creatorId, id } = body;
         if (
           typeof subtotal !== "number" ||
           typeof tax !== "number" ||
@@ -360,7 +360,13 @@ export default {
           return json({ error: "Missing or invalid fields" }, 400);
         }
 
-        const saleId = `sale-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        // Accept a client-generated id (used for the offline retry queue) so
+        // a retried request after a dropped connection can't create a
+        // duplicate sale — combined with INSERT OR IGNORE below, resubmitting
+        // the same sale id is always safe.
+        const saleId = (typeof id === "string" && id.trim() !== "")
+          ? id
+          : `sale-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const hasCreatedAt = typeof createdAt === "string" && createdAt.trim() !== "";
         const resolvedEventId = (typeof eventId === "string" && eventId.trim() !== "") ? eventId : "event-none";
         const resolvedCreatorId = (typeof creatorId === "string" && creatorId.trim() !== "") ? creatorId : "creator-alison";
@@ -382,8 +388,8 @@ export default {
             type: "execute",
             stmt: {
               sql: hasCreatedAt
-                ? "INSERT INTO sales (id, subtotal, tax, total, county, payment_method, event_id, creator_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                : "INSERT INTO sales (id, subtotal, tax, total, county, payment_method, event_id, creator_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ? "INSERT OR IGNORE INTO sales (id, subtotal, tax, total, county, payment_method, event_id, creator_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                : "INSERT OR IGNORE INTO sales (id, subtotal, tax, total, county, payment_method, event_id, creator_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
               args: saleArgs,
             },
           },
@@ -393,7 +399,7 @@ export default {
           statements.push({
             type: "execute",
             stmt: {
-              sql: "INSERT INTO sale_items (id, sale_id, product_id, description, unit_price, quantity, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)",
+              sql: "INSERT OR IGNORE INTO sale_items (id, sale_id, product_id, description, unit_price, quantity, line_total) VALUES (?, ?, ?, ?, ?, ?, ?)",
               args: [
                 { type: "text", value: `${saleId}-${item.key}` },
                 { type: "text", value: saleId },
