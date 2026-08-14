@@ -164,6 +164,28 @@ async function ensureCreatorsSchema(env) {
   ]);
 }
 
+async function ensurePaymentTypesSchema(env) {
+  // Self-healing: creates the payment_types table and seeds the defaults.
+  // sales.payment_method already stores the plain name string (e.g. "card",
+  // "cash"), so no column needs to be added to sales for this — this table
+  // just supplies the selectable list and each type's tax behavior.
+  await tursoPipelineTop(env, [
+    { type: "execute", stmt: { sql: `CREATE TABLE IF NOT EXISTS payment_types (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      tax_inclusive INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )` } },
+    { type: "close" },
+  ]);
+  await tursoPipelineTop(env, [
+    { type: "execute", stmt: { sql: "INSERT OR IGNORE INTO payment_types (id, name, tax_inclusive) VALUES ('pt-card', 'card', 0)" } },
+    { type: "execute", stmt: { sql: "INSERT OR IGNORE INTO payment_types (id, name, tax_inclusive) VALUES ('pt-cash', 'cash', 1)" } },
+    { type: "execute", stmt: { sql: "INSERT OR IGNORE INTO payment_types (id, name, tax_inclusive) VALUES ('pt-venmo', 'venmo', 1)" } },
+    { type: "close" },
+  ]);
+}
+
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(checkRatesNotice(env));
@@ -191,6 +213,51 @@ export default {
     const tursoPipeline = (statements) => tursoPipelineTop(env, statements);
 
     try {
+      // ---- GET /payment-types ----
+      if (url.pathname === "/payment-types" && request.method === "GET") {
+        await ensurePaymentTypesSchema(env);
+        const result = await tursoPipeline([
+          { type: "execute", stmt: { sql: "SELECT id, name, tax_inclusive FROM payment_types ORDER BY (id = 'pt-card') DESC, (id = 'pt-cash') DESC, name ASC" } },
+          { type: "close" },
+        ]);
+        const rows = rowsToObjects(getExecResult(result, 0));
+        const paymentTypes = rows.map(r => ({
+          id: r.id,
+          name: r.name,
+          taxInclusive: String(r.tax_inclusive) === "1",
+        }));
+        return json({ paymentTypes });
+      }
+
+      // ---- POST /payment-types (create or update) ----
+      if (url.pathname === "/payment-types" && request.method === "POST") {
+        await ensurePaymentTypesSchema(env);
+        const body = await request.json();
+        const { id, name, taxInclusive } = body;
+        if (!name || !String(name).trim()) {
+          return json({ error: "Missing name" }, 400);
+        }
+        const ptId = id || `pt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        await tursoPipeline([
+          {
+            type: "execute",
+            stmt: {
+              sql: `INSERT INTO payment_types (id, name, tax_inclusive) VALUES (?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                      name=excluded.name,
+                      tax_inclusive=excluded.tax_inclusive`,
+              args: [
+                { type: "text", value: ptId },
+                { type: "text", value: String(name).trim() },
+                { type: "integer", value: String(taxInclusive === false ? 0 : 1) },
+              ],
+            },
+          },
+          { type: "close" },
+        ]);
+        return json({ ok: true, id: ptId });
+      }
+
       // ---- GET /creators ----
       if (url.pathname === "/creators" && request.method === "GET") {
         await ensureCreatorsSchema(env);
