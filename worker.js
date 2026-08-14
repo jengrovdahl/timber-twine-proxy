@@ -101,6 +101,39 @@ async function checkRatesNotice(env) {
   return { checkedAt: now, changed, isFirstRun };
 }
 
+async function ensureEventsSchema(env) {
+  // Self-healing: creates the events table, adds sales.event_id if missing,
+  // and seeds the default fallback event. Safe to call on every relevant
+  // request; ADD COLUMN is wrapped since SQLite has no "IF NOT EXISTS" for it.
+  await tursoPipelineTop(env, [
+    { type: "execute", stmt: { sql: `CREATE TABLE IF NOT EXISTS events (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      location TEXT,
+      event_date TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )` } },
+    { type: "close" },
+  ]);
+  try {
+    await tursoPipelineTop(env, [
+      { type: "execute", stmt: { sql: "ALTER TABLE sales ADD COLUMN event_id TEXT" } },
+      { type: "close" },
+    ]);
+  } catch (err) {
+    // column already exists; ignore
+  }
+  await tursoPipelineTop(env, [
+    {
+      type: "execute",
+      stmt: {
+        sql: "INSERT OR IGNORE INTO events (id, name, location, event_date) VALUES ('event-none', 'Non-Event Sales', NULL, NULL)",
+      },
+    },
+    { type: "close" },
+  ]);
+}
+
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(checkRatesNotice(env));
@@ -128,6 +161,54 @@ export default {
     const tursoPipeline = (statements) => tursoPipelineTop(env, statements);
 
     try {
+      // ---- GET /events ----
+      if (url.pathname === "/events" && request.method === "GET") {
+        await ensureEventsSchema(env);
+        const result = await tursoPipeline([
+          { type: "execute", stmt: { sql: "SELECT id, name, location, event_date FROM events ORDER BY (id = 'event-none') DESC, event_date DESC, name ASC" } },
+          { type: "close" },
+        ]);
+        const rows = rowsToObjects(getExecResult(result, 0));
+        const events = rows.map(r => ({
+          id: r.id,
+          name: r.name,
+          location: r.location,
+          eventDate: r.event_date,
+        }));
+        return json({ events });
+      }
+
+      // ---- POST /events (create or update) ----
+      if (url.pathname === "/events" && request.method === "POST") {
+        await ensureEventsSchema(env);
+        const body = await request.json();
+        const { id, name, location, eventDate } = body;
+        if (!name || !String(name).trim()) {
+          return json({ error: "Missing name" }, 400);
+        }
+        const eventId = id || `event-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        await tursoPipeline([
+          {
+            type: "execute",
+            stmt: {
+              sql: `INSERT INTO events (id, name, location, event_date) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                      name=excluded.name,
+                      location=excluded.location,
+                      event_date=excluded.event_date`,
+              args: [
+                { type: "text", value: eventId },
+                { type: "text", value: String(name).trim() },
+                location ? { type: "text", value: String(location) } : { type: "null" },
+                eventDate ? { type: "text", value: String(eventDate) } : { type: "null" },
+              ],
+            },
+          },
+          { type: "close" },
+        ]);
+        return json({ ok: true, id: eventId });
+      }
+
       // ---- GET /products ----
       if (url.pathname === "/products" && request.method === "GET") {
         const result = await tursoPipeline([
@@ -198,8 +279,9 @@ export default {
 
       // ---- POST /sale (create) ----
       if (url.pathname === "/sale" && request.method === "POST") {
+        await ensureEventsSchema(env);
         const body = await request.json();
-        const { subtotal, tax, total, items, paymentMethod, location, createdAt } = body;
+        const { subtotal, tax, total, items, paymentMethod, location, createdAt, eventId } = body;
         if (
           typeof subtotal !== "number" ||
           typeof tax !== "number" ||
@@ -211,6 +293,7 @@ export default {
 
         const saleId = `sale-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const hasCreatedAt = typeof createdAt === "string" && createdAt.trim() !== "";
+        const resolvedEventId = (typeof eventId === "string" && eventId.trim() !== "") ? eventId : "event-none";
 
         const saleArgs = [
           { type: "text", value: saleId },
@@ -219,6 +302,7 @@ export default {
           { type: "float", value: total },
           location ? { type: "text", value: String(location) } : { type: "null" },
           paymentMethod ? { type: "text", value: String(paymentMethod) } : { type: "null" },
+          { type: "text", value: resolvedEventId },
         ];
         if (hasCreatedAt) saleArgs.push({ type: "text", value: createdAt });
 
@@ -227,8 +311,8 @@ export default {
             type: "execute",
             stmt: {
               sql: hasCreatedAt
-                ? "INSERT INTO sales (id, subtotal, tax, total, county, payment_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
-                : "INSERT INTO sales (id, subtotal, tax, total, county, payment_method) VALUES (?, ?, ?, ?, ?, ?)",
+                ? "INSERT INTO sales (id, subtotal, tax, total, county, payment_method, event_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                : "INSERT INTO sales (id, subtotal, tax, total, county, payment_method, event_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
               args: saleArgs,
             },
           },
@@ -258,15 +342,18 @@ export default {
         return json({ ok: true, saleId });
       }
 
-      // ---- GET /sales?from=&to= (history) ----
+      // ---- GET /sales?from=&to=&eventId= (history) ----
       if (url.pathname === "/sales" && request.method === "GET") {
+        await ensureEventsSchema(env);
         const fromUtc = url.searchParams.get("fromUtc");
         const toUtc = url.searchParams.get("toUtc");
-        let sql = "SELECT id, subtotal, tax, total, county, payment_method, created_at FROM sales";
+        const eventId = url.searchParams.get("eventId");
+        let sql = "SELECT id, subtotal, tax, total, county, payment_method, created_at, event_id FROM sales";
         const args = [];
         const conditions = [];
         if (fromUtc) { conditions.push("created_at >= ?"); args.push({ type: "text", value: fromUtc }); }
         if (toUtc) { conditions.push("created_at <= ?"); args.push({ type: "text", value: toUtc }); }
+        if (eventId) { conditions.push("event_id = ?"); args.push({ type: "text", value: eventId }); }
         if (conditions.length) sql += " WHERE " + conditions.join(" AND ");
         sql += " ORDER BY created_at DESC";
 
@@ -298,6 +385,7 @@ export default {
           location: s.county,
           paymentMethod: s.payment_method,
           createdAt: s.created_at,
+          eventId: s.event_id || "event-none",
           items: itemsBySale[s.id] || [],
         }));
 
@@ -306,10 +394,12 @@ export default {
 
       // ---- PATCH /sales (edit) ----
       if (url.pathname === "/sales" && request.method === "PATCH") {
+        await ensureEventsSchema(env);
         const body = await request.json();
-        const { id, subtotal, tax, total, paymentMethod, location, createdAt } = body;
+        const { id, subtotal, tax, total, paymentMethod, location, createdAt, eventId } = body;
         if (!id) return json({ error: "Missing id" }, 400);
         const hasCreatedAt = typeof createdAt === "string" && createdAt.trim() !== "";
+        const hasEventId = typeof eventId === "string" && eventId.trim() !== "";
         const updateArgs = [
           { type: "float", value: subtotal },
           { type: "float", value: tax },
@@ -318,14 +408,16 @@ export default {
           location ? { type: "text", value: String(location) } : { type: "null" },
         ];
         if (hasCreatedAt) updateArgs.push({ type: "text", value: createdAt });
+        if (hasEventId) updateArgs.push({ type: "text", value: eventId });
         updateArgs.push({ type: "text", value: id });
+        const setClauses = ["subtotal = ?", "tax = ?", "total = ?", "payment_method = ?", "county = ?"];
+        if (hasCreatedAt) setClauses.push("created_at = ?");
+        if (hasEventId) setClauses.push("event_id = ?");
         await tursoPipeline([
           {
             type: "execute",
             stmt: {
-              sql: hasCreatedAt
-                ? "UPDATE sales SET subtotal = ?, tax = ?, total = ?, payment_method = ?, county = ?, created_at = ? WHERE id = ?"
-                : "UPDATE sales SET subtotal = ?, tax = ?, total = ?, payment_method = ?, county = ? WHERE id = ?",
+              sql: `UPDATE sales SET ${setClauses.join(", ")} WHERE id = ?`,
               args: updateArgs,
             },
           },
