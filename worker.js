@@ -199,7 +199,7 @@ export default {
       // ---- POST /sale (create) ----
       if (url.pathname === "/sale" && request.method === "POST") {
         const body = await request.json();
-        const { subtotal, tax, total, items, paymentMethod, location } = body;
+        const { subtotal, tax, total, items, paymentMethod, location, createdAt } = body;
         if (
           typeof subtotal !== "number" ||
           typeof tax !== "number" ||
@@ -210,20 +210,26 @@ export default {
         }
 
         const saleId = `sale-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const hasCreatedAt = typeof createdAt === "string" && createdAt.trim() !== "";
+
+        const saleArgs = [
+          { type: "text", value: saleId },
+          { type: "float", value: subtotal },
+          { type: "float", value: tax },
+          { type: "float", value: total },
+          location ? { type: "text", value: String(location) } : { type: "null" },
+          paymentMethod ? { type: "text", value: String(paymentMethod) } : { type: "null" },
+        ];
+        if (hasCreatedAt) saleArgs.push({ type: "text", value: createdAt });
 
         const statements = [
           {
             type: "execute",
             stmt: {
-              sql: "INSERT INTO sales (id, subtotal, tax, total, county, payment_method) VALUES (?, ?, ?, ?, ?, ?)",
-              args: [
-                { type: "text", value: saleId },
-                { type: "float", value: subtotal },
-                { type: "float", value: tax },
-                { type: "float", value: total },
-                location ? { type: "text", value: String(location) } : { type: "null" },
-                paymentMethod ? { type: "text", value: String(paymentMethod) } : { type: "null" },
-              ],
+              sql: hasCreatedAt
+                ? "INSERT INTO sales (id, subtotal, tax, total, county, payment_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+                : "INSERT INTO sales (id, subtotal, tax, total, county, payment_method) VALUES (?, ?, ?, ?, ?, ?)",
+              args: saleArgs,
             },
           },
         ];
@@ -301,21 +307,26 @@ export default {
       // ---- PATCH /sales (edit) ----
       if (url.pathname === "/sales" && request.method === "PATCH") {
         const body = await request.json();
-        const { id, subtotal, tax, total, paymentMethod, location } = body;
+        const { id, subtotal, tax, total, paymentMethod, location, createdAt } = body;
         if (!id) return json({ error: "Missing id" }, 400);
+        const hasCreatedAt = typeof createdAt === "string" && createdAt.trim() !== "";
+        const updateArgs = [
+          { type: "float", value: subtotal },
+          { type: "float", value: tax },
+          { type: "float", value: total },
+          paymentMethod ? { type: "text", value: String(paymentMethod) } : { type: "null" },
+          location ? { type: "text", value: String(location) } : { type: "null" },
+        ];
+        if (hasCreatedAt) updateArgs.push({ type: "text", value: createdAt });
+        updateArgs.push({ type: "text", value: id });
         await tursoPipeline([
           {
             type: "execute",
             stmt: {
-              sql: "UPDATE sales SET subtotal = ?, tax = ?, total = ?, payment_method = ?, county = ? WHERE id = ?",
-              args: [
-                { type: "float", value: subtotal },
-                { type: "float", value: tax },
-                { type: "float", value: total },
-                paymentMethod ? { type: "text", value: String(paymentMethod) } : { type: "null" },
-                location ? { type: "text", value: String(location) } : { type: "null" },
-                { type: "text", value: id },
-              ],
+              sql: hasCreatedAt
+                ? "UPDATE sales SET subtotal = ?, tax = ?, total = ?, payment_method = ?, county = ?, created_at = ? WHERE id = ?"
+                : "UPDATE sales SET subtotal = ?, tax = ?, total = ?, payment_method = ?, county = ? WHERE id = ?",
+              args: updateArgs,
             },
           },
           { type: "close" },
