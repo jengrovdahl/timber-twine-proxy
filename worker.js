@@ -254,13 +254,13 @@ export default {
 
       // ---- GET /sales?from=&to= (history) ----
       if (url.pathname === "/sales" && request.method === "GET") {
-        const from = url.searchParams.get("from");
-        const to = url.searchParams.get("to");
+        const fromUtc = url.searchParams.get("fromUtc");
+        const toUtc = url.searchParams.get("toUtc");
         let sql = "SELECT id, subtotal, tax, total, county, payment_method, created_at FROM sales";
         const args = [];
         const conditions = [];
-        if (from) { conditions.push("date(created_at) >= date(?)"); args.push({ type: "text", value: from }); }
-        if (to) { conditions.push("date(created_at) <= date(?)"); args.push({ type: "text", value: to }); }
+        if (fromUtc) { conditions.push("created_at >= ?"); args.push({ type: "text", value: fromUtc }); }
+        if (toUtc) { conditions.push("created_at <= ?"); args.push({ type: "text", value: toUtc }); }
         if (conditions.length) sql += " WHERE " + conditions.join(" AND ");
         sql += " ORDER BY created_at DESC";
 
