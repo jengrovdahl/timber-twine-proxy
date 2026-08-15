@@ -486,7 +486,7 @@ export default {
         return json({ ok: true, saleId });
       }
 
-      // ---- GET /sales?from=&to=&eventId=&creatorId= (history) ----
+      // ---- GET /sales?from=&to=&eventId=&creatorId=&product= (history) ----
       if (url.pathname === "/sales" && request.method === "GET") {
         await ensureEventsSchema(env);
         await ensureCreatorsSchema(env);
@@ -494,6 +494,7 @@ export default {
         const toUtc = url.searchParams.get("toUtc");
         const eventId = url.searchParams.get("eventId");
         const creatorId = url.searchParams.get("creatorId");
+        const product = url.searchParams.get("product");
         let sql = "SELECT id, subtotal, tax, total, county, payment_method, created_at, event_id, creator_id FROM sales";
         const args = [];
         const conditions = [];
@@ -501,6 +502,10 @@ export default {
         if (toUtc) { conditions.push("created_at <= ?"); args.push({ type: "text", value: toUtc }); }
         if (eventId) { conditions.push("event_id = ?"); args.push({ type: "text", value: eventId }); }
         if (creatorId) { conditions.push("creator_id = ?"); args.push({ type: "text", value: creatorId }); }
+        if (product) {
+          conditions.push("id IN (SELECT sale_id FROM sale_items WHERE description LIKE ?)");
+          args.push({ type: "text", value: `%${product}%` });
+        }
         if (conditions.length) sql += " WHERE " + conditions.join(" AND ");
         sql += " ORDER BY created_at DESC";
 
