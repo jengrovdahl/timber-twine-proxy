@@ -478,6 +478,27 @@ export default {
               ],
             },
           });
+
+          // Take the sold quantity out of inventory. changes() reports how
+          // many rows the INSERT OR IGNORE just above actually inserted: 1
+          // for a brand-new line, 0 if this sale was already recorded (a
+          // retry after a dropped connection). So stock is only ever
+          // reduced once per sale line, no matter how many times the same
+          // sale is re-sent. Never goes below zero, skips untracked items,
+          // and is a harmless no-op for custom lines with no product id.
+          const qty = parseInt(item.qty, 10);
+          if (item.id && Number.isFinite(qty) && qty > 0) {
+            statements.push({
+              type: "execute",
+              stmt: {
+                sql: "UPDATE products SET stock = MAX(0, stock - ?) WHERE id = ? AND track_stock = 1 AND changes() > 0",
+                args: [
+                  { type: "integer", value: String(qty) },
+                  { type: "text", value: String(item.id) },
+                ],
+              },
+            });
+          }
         }
 
         statements.push({ type: "close" });
