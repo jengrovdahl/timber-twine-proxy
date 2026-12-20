@@ -258,6 +258,38 @@ export default {
         return json({ ok: true, id: ptId });
       }
 
+      // ---- GET /goal-counts  — this maker's counts toward joint booth goals (The Crooked Acorn) ----
+      if (url.pathname === "/goal-counts" && request.method === "GET") {
+        await tursoPipeline([
+          { type: "execute", stmt: { sql: "CREATE TABLE IF NOT EXISTS goal_counts (key TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT (datetime('now')))" } },
+          { type: "close" },
+        ]);
+        const result = await tursoPipeline([
+          { type: "execute", stmt: { sql: "SELECT key, count, updated_at FROM goal_counts" } },
+          { type: "close" },
+        ]);
+        const counts = {};
+        rowsToObjects(getExecResult(result, 0)).forEach(r => { counts[r.key] = Number(r.count) || 0; });
+        return json({ counts });
+      }
+
+      // ---- POST /goal-counts  { key, count } — set one count (keys look like "event|item|size") ----
+      if (url.pathname === "/goal-counts" && request.method === "POST") {
+        const body = await request.json();
+        const key = String((body && body.key) || "").trim();
+        const count = Math.max(0, Math.floor(Number(body && body.count) || 0));
+        if (!key || key.length > 200) return json({ error: "Missing key" }, 400);
+        await tursoPipeline([
+          { type: "execute", stmt: { sql: "CREATE TABLE IF NOT EXISTS goal_counts (key TEXT PRIMARY KEY, count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL DEFAULT (datetime('now')))" } },
+          { type: "execute", stmt: {
+            sql: "INSERT INTO goal_counts (key, count, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET count=excluded.count, updated_at=excluded.updated_at",
+            args: [{ type: "text", value: key }, { type: "integer", value: String(count) }],
+          } },
+          { type: "close" },
+        ]);
+        return json({ ok: true, key, count });
+      }
+
       // ---- GET /creators ----
       if (url.pathname === "/creators" && request.method === "GET") {
         await ensureCreatorsSchema(env);
