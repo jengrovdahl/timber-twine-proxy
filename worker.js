@@ -290,6 +290,41 @@ export default {
         return json({ ok: true, key, count });
       }
 
+      // ---- POST /stock-adjust  { id, delta } — add or remove stock by a relative amount (Booth Goals +/−).
+      //      Relative, so two devices tapping at once can't overwrite each other. Also turns stock tracking on.
+      if (url.pathname === "/stock-adjust" && request.method === "POST") {
+        const body = await request.json();
+        const id = String((body && body.id) || "").trim();
+        const delta = Math.trunc(Number(body && body.delta) || 0);
+        if (!id || id.length > 200) return json({ error: "Missing id" }, 400);
+        if (Math.abs(delta) > 10000) return json({ error: "Bad delta" }, 400);
+        const result = await tursoPipeline([
+          { type: "execute", stmt: { sql: "UPDATE products SET stock = MAX(0, stock + ?), track_stock = 1 WHERE id = ?",
+            args: [{ type: "integer", value: String(delta) }, { type: "text", value: id }] } },
+          { type: "execute", stmt: { sql: "SELECT stock FROM products WHERE id = ?", args: [{ type: "text", value: id }] } },
+          { type: "close" },
+        ]);
+        const rows = rowsToObjects(getExecResult(result, 1));
+        if (!rows.length) return json({ error: "No product with that id" }, 404);
+        return json({ ok: true, id, stock: Number(rows[0].stock) || 0 });
+      }
+
+      // ---- POST /sold  { items: [{ id, since }] } — units sold per product since a time (Booth Goals "Sold") ----
+      if (url.pathname === "/sold" && request.method === "POST") {
+        const body = await request.json();
+        const items = (Array.isArray(body && body.items) ? body.items : []).slice(0, 300)
+          .map(i => ({ id: String(i.id || "").slice(0, 200), since: String(i.since || "1970-01-01") }))
+          .filter(i => i.id);
+        if (!items.length) return json({ sold: {} });
+        const stmts = items.map(i => ({ type: "execute", stmt: {
+          sql: "SELECT COALESCE(SUM(si.quantity), 0) AS n FROM sale_items si JOIN sales s ON s.id = si.sale_id WHERE si.product_id = ? AND julianday(s.created_at) >= julianday(?)",
+          args: [{ type: "text", value: i.id }, { type: "text", value: i.since }] } }));
+        const result = await tursoPipeline([...stmts, { type: "close" }]);
+        const sold = {};
+        items.forEach((i, n) => { const r = rowsToObjects(getExecResult(result, n))[0]; sold[i.id] = Number(r && r.n) || 0; });
+        return json({ sold });
+      }
+
       // ---- GET /creators ----
       if (url.pathname === "/creators" && request.method === "GET") {
         await ensureCreatorsSchema(env);
