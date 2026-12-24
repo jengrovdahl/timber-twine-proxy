@@ -309,6 +309,22 @@ export default {
         return json({ ok: true, id, stock: Number(rows[0].stock) || 0 });
       }
 
+      // ---- POST /price  { id, price } — change only a product's price (Booth Goals keeps goal and catalog prices in sync) ----
+      if (url.pathname === "/price" && request.method === "POST") {
+        const body = await request.json();
+        const id = String((body && body.id) || "").trim();
+        const price = Math.round(Number(body && body.price) * 100) / 100;
+        if (!id || id.length > 200 || !Number.isFinite(price) || price < 0 || price > 100000) return json({ error: "Bad id or price" }, 400);
+        const result = await tursoPipeline([
+          { type: "execute", stmt: { sql: "UPDATE products SET price = ? WHERE id = ?", args: [{ type: "float", value: price }, { type: "text", value: id }] } },
+          { type: "execute", stmt: { sql: "SELECT price FROM products WHERE id = ?", args: [{ type: "text", value: id }] } },
+          { type: "close" },
+        ]);
+        const rows = rowsToObjects(getExecResult(result, 1));
+        if (!rows.length) return json({ error: "No product with that id" }, 404);
+        return json({ ok: true, id, price: Number(rows[0].price) });
+      }
+
       // ---- POST /sold  { items: [{ id, since }] } — units sold per product since a time (Booth Goals "Sold") ----
       if (url.pathname === "/sold" && request.method === "POST") {
         const body = await request.json();
