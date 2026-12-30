@@ -14,6 +14,20 @@ async function tursoPipelineTop(env, statements) {
   return res.json();
 }
 
+// Barcode column (added the first time it's needed). Codes are scanned at checkout.
+async function ensureBarcodeColumn(env) {
+  if (globalThis.__ttBarcodeCol) return;
+  const r = await tursoPipelineTop(env, [{ type: "execute", stmt: { sql: "ALTER TABLE products ADD COLUMN barcode TEXT" } }, { type: "close" }]);
+  const res = r.results && r.results[0];
+  if (res && res.type === "error" && !/duplicate column/i.test(JSON.stringify(res.error))) throw new Error(JSON.stringify(res.error));
+  globalThis.__ttBarcodeCol = true;
+}
+async function barcodeOwner(env, code, notId) {
+  const r = await tursoPipelineTop(env, [{ type: "execute", stmt: { sql: "SELECT id, name FROM products WHERE barcode IS NOT NULL AND lower(trim(barcode)) = lower(trim(?)) AND id != ?",
+    args: [{ type: "text", value: String(code) }, { type: "text", value: String(notId || "") }] } }, { type: "close" }]);
+  return rowsToObjects(getExecResult(r, 0))[0] || null;
+}
+
 function rowsToObjects(execResult) {
   const { cols, rows } = execResult;
   return rows.map(row => {
@@ -429,8 +443,9 @@ export default {
 
       // ---- GET /products ----
       if (url.pathname === "/products" && request.method === "GET") {
+        await ensureBarcodeColumn(env);
         const result = await tursoPipeline([
-          { type: "execute", stmt: { sql: "SELECT id, name, category, price, stock, track_stock, variable_price FROM products ORDER BY name" } },
+          { type: "execute", stmt: { sql: "SELECT id, name, category, price, stock, track_stock, variable_price, barcode FROM products ORDER BY name" } },
           { type: "close" },
         ]);
         const rows = rowsToObjects(getExecResult(result, 0));
@@ -442,6 +457,7 @@ export default {
           stock: parseInt(r.stock, 10),
           trackStock: String(r.track_stock) === "1",
           variablePrice: String(r.variable_price) === "1",
+          barcode: r.barcode ? String(r.barcode) : null,
         }));
         return json({ products });
       }
@@ -456,6 +472,13 @@ export default {
         }
         const normalizedPrice = hasValidPrice ? price : 0;
         const productId = id || `p-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        // Barcode is only changed when the request includes it (older screens that don't send it keep the code).
+        const hasBarcode = Object.prototype.hasOwnProperty.call(body, "barcode");
+        const barcode = hasBarcode && body.barcode ? String(body.barcode).trim() : null;
+        if (hasBarcode) {
+          await ensureBarcodeColumn(env);
+          if (barcode) { const o = await barcodeOwner(env, barcode, productId); if (o) return json({ error: `That barcode is already used by ${o.name}.` }, 409); }
+        }
         await tursoPipeline([
           {
             type: "execute",
@@ -479,9 +502,34 @@ export default {
               ],
             },
           },
+          ...(hasBarcode ? [{ type: "execute", stmt: { sql: "UPDATE products SET barcode = ? WHERE id = ?",
+            args: [barcode ? { type: "text", value: barcode } : { type: "null" }, { type: "text", value: productId }] } }] : []),
           { type: "close" },
         ]);
         return json({ ok: true, id: productId });
+      }
+
+      // ---- POST /barcodes  { codes: [{ id, barcode }] } — set or clear several at once ----
+      if (url.pathname === "/barcodes" && request.method === "POST") {
+        await ensureBarcodeColumn(env);
+        const body = await request.json().catch(() => ({}));
+        const codes = Array.isArray(body.codes) ? body.codes.filter(c => c && c.id) : [];
+        if (!codes.length) return json({ error: "No codes" }, 400);
+        const cur = rowsToObjects(getExecResult(await tursoPipeline([{ type: "execute", stmt: { sql: "SELECT id, name, barcode FROM products" } }, { type: "close" }]), 0));
+        const changing = new Set(codes.map(c => String(c.id)));
+        const taken = {};
+        cur.forEach(p => { if (p.barcode && !changing.has(String(p.id))) taken[String(p.barcode).trim().toLowerCase()] = p.name; });
+        for (const c of codes) {
+          const b = String(c.barcode || "").trim().toLowerCase(); if (!b) continue;
+          if (taken[b]) return json({ error: `Barcode ${c.barcode} is already used by ${taken[b]}. Nothing was saved.` }, 409);
+          taken[b] = (cur.find(p => String(p.id) === String(c.id)) || {}).name || c.id;
+        }
+        await tursoPipeline([
+          ...codes.map(c => ({ type: "execute", stmt: { sql: "UPDATE products SET barcode = ? WHERE id = ?",
+            args: [String(c.barcode || "").trim() ? { type: "text", value: String(c.barcode).trim() } : { type: "null" }, { type: "text", value: String(c.id) }] } })),
+          { type: "close" },
+        ]);
+        return json({ ok: true, count: codes.length });
       }
 
       // ---- DELETE /products?id=... ----
